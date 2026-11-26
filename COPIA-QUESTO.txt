@@ -1,0 +1,1244 @@
+name: Compila APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Crea i file del progetto
+        run: |
+          mkdir -p 'app'
+          cat > 'app/build.gradle.kts' <<'__ARCHIVIO_FINE__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+              id("com.google.devtools.ksp")
+          }
+
+          android {
+              namespace = "app.archiviotag"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "app.archiviotag"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              buildFeatures {
+                  compose = true
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-compose:1.9.2")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
+              implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
+
+              implementation(platform("androidx.compose:compose-bom:2024.09.03"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.ui:ui-graphics")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.material:material-icons-core")
+
+              implementation("androidx.room:room-runtime:2.6.1")
+              implementation("androidx.room:room-ktx:2.6.1")
+              ksp("androidx.room:room-compiler:2.6.1")
+          }
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main'
+          cat > 'app/src/main/AndroidManifest.xml' <<'__ARCHIVIO_FINE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-feature
+                  android:name="android.hardware.usb.host"
+                  android:required="false" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.ArchivioTag">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+
+          </manifest>
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/java/app/archiviotag'
+          cat > 'app/src/main/java/app/archiviotag/Csv.kt' <<'__ARCHIVIO_FINE__'
+          package app.archiviotag
+
+          object Csv {
+              fun cell(value: String): String =
+                  if (value.any { it == ';' || it == '"' || it == '\n' || it == '\r' }) {
+                      "\"" + value.replace("\"", "\"\"") + "\""
+                  } else {
+                      value
+                  }
+
+              fun parse(raw: String): List<List<String>> {
+                  val text = raw.removePrefix("﻿")
+                  val firstLine = text.lineSequence().firstOrNull().orEmpty()
+                  val sep = if (firstLine.contains(';')) ';' else ','
+                  val rows = mutableListOf<List<String>>()
+                  var row = mutableListOf<String>()
+                  val sb = StringBuilder()
+                  var inQuotes = false
+                  var i = 0
+                  while (i < text.length) {
+                      val c = text[i]
+                      if (inQuotes) {
+                          if (c == '"') {
+                              if (i + 1 < text.length && text[i + 1] == '"') {
+                                  sb.append('"')
+                                  i++
+                              } else {
+                                  inQuotes = false
+                              }
+                          } else {
+                              sb.append(c)
+                          }
+                      } else if (c == '"') {
+                          inQuotes = true
+                      } else if (c == sep) {
+                          row.add(sb.toString())
+                          sb.clear()
+                      } else if (c == '\n' || c == '\r') {
+                          if (c == '\r' && i + 1 < text.length && text[i + 1] == '\n') i++
+                          row.add(sb.toString())
+                          sb.clear()
+                          if (row.any { it.isNotEmpty() }) rows.add(row)
+                          row = mutableListOf()
+                      } else {
+                          sb.append(c)
+                      }
+                      i++
+                  }
+                  if (sb.isNotEmpty() || row.isNotEmpty()) {
+                      row.add(sb.toString())
+                      if (row.any { it.isNotEmpty() }) rows.add(row)
+                  }
+                  return rows
+              }
+          }
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/java/app/archiviotag'
+          cat > 'app/src/main/java/app/archiviotag/MainActivity.kt' <<'__ARCHIVIO_FINE__'
+          package app.archiviotag
+
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.KeyEvent
+          import androidx.activity.ComponentActivity
+          import androidx.activity.SystemBarStyle
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import androidx.activity.viewModels
+          import app.archiviotag.ui.ArchivioTheme
+          import app.archiviotag.ui.MainScreen
+
+          class MainActivity : ComponentActivity() {
+
+              private val vm: TagViewModel by viewModels()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  enableEdgeToEdge(
+                      statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+                      navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+                  )
+                  setContent {
+                      ArchivioTheme {
+                          MainScreen(vm)
+                      }
+                  }
+              }
+
+              /**
+               * Il lettore R65D-USB si comporta come una tastiera: invia le cifre del tag e poi Invio.
+               * Raccogliamo i tasti qui, prima che arrivino alla schermata.
+               */
+              override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                  if (!vm.scanEnabled || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
+                      return super.dispatchKeyEvent(event)
+                  }
+                  val isEnter = event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+                  if (isEnter) {
+                      if (!vm.hasBuffer()) return super.dispatchKeyEvent(event)
+                      if (event.action == KeyEvent.ACTION_DOWN) vm.finishScan()
+                      return true
+                  }
+                  if (event.isPrintingKey) {
+                      if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                          val ch = event.unicodeChar.toChar()
+                          if (!ch.isWhitespace()) vm.appendChar(ch)
+                      }
+                      return true
+                  }
+                  return super.dispatchKeyEvent(event)
+              }
+          }
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/java/app/archiviotag'
+          cat > 'app/src/main/java/app/archiviotag/TagViewModel.kt' <<'__ARCHIVIO_FINE__'
+          package app.archiviotag
+
+          import android.app.Application
+          import android.content.Context
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.setValue
+          import androidx.lifecycle.AndroidViewModel
+          import androidx.lifecycle.viewModelScope
+          import app.archiviotag.data.AppDatabase
+          import app.archiviotag.data.Tag
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.SharingStarted
+          import kotlinx.coroutines.flow.StateFlow
+          import kotlinx.coroutines.flow.combine
+          import kotlinx.coroutines.flow.stateIn
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.sync.Mutex
+          import kotlinx.coroutines.sync.withLock
+          import java.time.Instant
+
+          sealed interface ScanState {
+              data object Idle : ScanState
+              data object Reading : ScanState
+              data class Result(val id: Long, val code: String, val isNew: Boolean) : ScanState
+          }
+
+          class TagViewModel(app: Application) : AndroidViewModel(app) {
+
+              private val dao = AppDatabase.get(app).tagDao()
+              private val mutex = Mutex()
+              private val buffer = StringBuilder()
+              private var resetJob: Job? = null
+              private var lastResult: ScanState.Result? = null
+
+              val query = MutableStateFlow("")
+
+              val tags: StateFlow<List<Tag>> = dao.observeAll()
+                  .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+              val filtered: StateFlow<List<Tag>> = combine(tags, query) { list, q ->
+                  val s = q.trim().lowercase()
+                  if (s.isEmpty()) list else list.filter {
+                      it.name.lowercase().contains(s) ||
+                          it.note.lowercase().contains(s) ||
+                          it.code.lowercase().contains(s)
+                  }
+              }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+              var scanState: ScanState by mutableStateOf(ScanState.Idle)
+                  private set
+              var editing: Tag? by mutableStateOf(null)
+              var searchFocused: Boolean by mutableStateOf(false)
+              var manualOpen: Boolean by mutableStateOf(false)
+
+              /** Il lettore USB "scrive" come una tastiera: ascoltiamo solo quando nessun campo di testo è attivo. */
+              val scanEnabled: Boolean
+                  get() = !searchFocused && editing == null && !manualOpen
+
+              fun hasBuffer(): Boolean = buffer.isNotEmpty()
+
+              fun appendChar(ch: Char) {
+                  buffer.append(ch)
+                  scanState = ScanState.Reading
+                  resetJob?.cancel()
+                  resetJob = viewModelScope.launch {
+                      delay(600)
+                      buffer.clear()
+                      scanState = lastResult ?: ScanState.Idle
+                  }
+              }
+
+              fun finishScan() {
+                  resetJob?.cancel()
+                  val code = buffer.toString()
+                  buffer.clear()
+                  if (code.length >= 3) register(code) else scanState = lastResult ?: ScanState.Idle
+              }
+
+              fun register(raw: String) {
+                  val code = raw.filter { !it.isWhitespace() }
+                  if (code.length < 3) return
+                  viewModelScope.launch {
+                      mutex.withLock {
+                          val now = System.currentTimeMillis()
+                          val existing = dao.findByCode(code)
+                          val tag: Tag
+                          val isNew: Boolean
+                          if (existing == null) {
+                              val t = Tag(code = code, createdAt = now, lastSeen = now)
+                              tag = t.copy(id = dao.insert(t))
+                              isNew = true
+                          } else {
+                              tag = existing.copy(lastSeen = now, readCount = existing.readCount + 1)
+                              dao.update(tag)
+                              isNew = false
+                          }
+                          val result = ScanState.Result(tag.id, tag.code, isNew)
+                          lastResult = result
+                          scanState = result
+                          query.value = ""
+                          if (tag.name.isBlank()) editing = tag
+                          vibrate()
+                      }
+                  }
+              }
+
+              fun save(tag: Tag, name: String, note: String) {
+                  viewModelScope.launch {
+                      mutex.withLock {
+                          val current = dao.findByCode(tag.code)
+                          if (current != null) dao.update(current.copy(name = name.trim(), note = note.trim()))
+                      }
+                      editing = null
+                  }
+              }
+
+              fun delete(tag: Tag) {
+                  viewModelScope.launch {
+                      mutex.withLock { dao.delete(tag) }
+                      if (lastResult?.id == tag.id) {
+                          lastResult = null
+                          scanState = ScanState.Idle
+                      }
+                      editing = null
+                  }
+              }
+
+              suspend fun buildCsv(): String {
+                  val sb = StringBuilder("﻿")
+                  sb.append("Codice;Nome;Nota;Prima lettura;Ultima lettura;Letture\r\n")
+                  dao.getAll().forEach { t ->
+                      sb.append(
+                          listOf(
+                              t.code,
+                              t.name,
+                              t.note,
+                              Instant.ofEpochMilli(t.createdAt).toString(),
+                              Instant.ofEpochMilli(t.lastSeen).toString(),
+                              t.readCount.toString()
+                          ).joinToString(";") { Csv.cell(it) }
+                      ).append("\r\n")
+                  }
+                  return sb.toString()
+              }
+
+              /** Importa un CSV esportato dall'app. Ritorna quanti tag sono stati aggiunti o aggiornati. */
+              suspend fun importCsv(text: String): Int {
+                  val rows = Csv.parse(text)
+                  var done = 0
+                  mutex.withLock {
+                      val now = System.currentTimeMillis()
+                      for ((index, r) in rows.withIndex()) {
+                          val code = r.getOrNull(0)?.filter { !it.isWhitespace() }.orEmpty()
+                          if (code.length < 3) continue
+                          if (index == 0 && code.equals("Codice", ignoreCase = true)) continue
+                          val name = r.getOrNull(1).orEmpty().trim()
+                          val note = r.getOrNull(2).orEmpty().trim()
+                          val created = parseDate(r.getOrNull(3), now)
+                          val last = parseDate(r.getOrNull(4), now)
+                          val count = r.getOrNull(5)?.trim()?.toIntOrNull() ?: 1
+                          val existing = dao.findByCode(code)
+                          if (existing == null) {
+                              dao.insert(Tag(code = code, name = name, note = note, createdAt = created, lastSeen = last, readCount = count))
+                          } else {
+                              dao.update(
+                                  existing.copy(
+                                      name = name.ifBlank { existing.name },
+                                      note = note.ifBlank { existing.note },
+                                      createdAt = minOf(existing.createdAt, created),
+                                      lastSeen = maxOf(existing.lastSeen, last),
+                                      readCount = maxOf(existing.readCount, count)
+                                  )
+                              )
+                          }
+                          done++
+                      }
+                  }
+                  return done
+              }
+
+              private fun parseDate(s: String?, fallback: Long): Long =
+                  runCatching { Instant.parse(s!!.trim()).toEpochMilli() }.getOrDefault(fallback)
+
+              @Suppress("DEPRECATION")
+              private fun vibrate() {
+                  runCatching {
+                      val v = getApplication<Application>().getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                      v.vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
+                  }
+              }
+          }
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/java/app/archiviotag/data'
+          cat > 'app/src/main/java/app/archiviotag/data/Data.kt' <<'__ARCHIVIO_FINE__'
+          package app.archiviotag.data
+
+          import android.content.Context
+          import androidx.room.Dao
+          import androidx.room.Database
+          import androidx.room.Delete
+          import androidx.room.Entity
+          import androidx.room.Index
+          import androidx.room.Insert
+          import androidx.room.PrimaryKey
+          import androidx.room.Query
+          import androidx.room.Room
+          import androidx.room.RoomDatabase
+          import androidx.room.Update
+          import kotlinx.coroutines.flow.Flow
+
+          @Entity(tableName = "tags", indices = [Index(value = ["code"], unique = true)])
+          data class Tag(
+              @PrimaryKey(autoGenerate = true) val id: Long = 0,
+              val code: String,
+              val name: String = "",
+              val note: String = "",
+              val createdAt: Long,
+              val lastSeen: Long,
+              val readCount: Int = 1
+          )
+
+          @Dao
+          interface TagDao {
+              @Query("SELECT * FROM tags ORDER BY lastSeen DESC")
+              fun observeAll(): Flow<List<Tag>>
+
+              @Query("SELECT * FROM tags ORDER BY name COLLATE NOCASE, code")
+              suspend fun getAll(): List<Tag>
+
+              @Query("SELECT * FROM tags WHERE code = :code LIMIT 1")
+              suspend fun findByCode(code: String): Tag?
+
+              @Insert
+              suspend fun insert(tag: Tag): Long
+
+              @Update
+              suspend fun update(tag: Tag)
+
+              @Delete
+              suspend fun delete(tag: Tag)
+          }
+
+          @Database(entities = [Tag::class], version = 1, exportSchema = false)
+          abstract class AppDatabase : RoomDatabase() {
+              abstract fun tagDao(): TagDao
+
+              companion object {
+                  @Volatile
+                  private var instance: AppDatabase? = null
+
+                  fun get(context: Context): AppDatabase =
+                      instance ?: synchronized(this) {
+                          instance ?: Room.databaseBuilder(
+                              context.applicationContext,
+                              AppDatabase::class.java,
+                              "tags.db"
+                          ).build().also { instance = it }
+                      }
+              }
+          }
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/java/app/archiviotag/ui'
+          cat > 'app/src/main/java/app/archiviotag/ui/Components.kt' <<'__ARCHIVIO_FINE__'
+          package app.archiviotag.ui
+
+          import androidx.compose.animation.core.LinearEasing
+          import androidx.compose.animation.core.RepeatMode
+          import androidx.compose.animation.core.animateFloat
+          import androidx.compose.animation.core.infiniteRepeatable
+          import androidx.compose.animation.core.rememberInfiniteTransition
+          import androidx.compose.animation.core.tween
+          import androidx.compose.foundation.BorderStroke
+          import androidx.compose.foundation.Canvas
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.heightIn
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.size
+          import androidx.compose.foundation.shape.CircleShape
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.ButtonDefaults
+          import androidx.compose.material3.Card
+          import androidx.compose.material3.CardDefaults
+          import androidx.compose.material3.Text
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.getValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.geometry.Size
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.StrokeCap
+          import androidx.compose.ui.graphics.drawscope.Stroke
+          import androidx.compose.ui.text.font.FontFamily
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import app.archiviotag.ScanState
+          import app.archiviotag.data.Tag
+          import java.time.Instant
+          import java.time.LocalDate
+          import java.time.ZoneId
+          import java.time.format.DateTimeFormatter
+          import java.util.Locale
+          import kotlin.math.PI
+          import kotlin.math.sin
+
+          private val dayFmt = DateTimeFormatter.ofPattern("d MMM", Locale.ITALIAN)
+          private val hourFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.ITALIAN)
+
+          fun whenText(ts: Long): String {
+              val zone = ZoneId.systemDefault()
+              val dt = Instant.ofEpochMilli(ts).atZone(zone)
+              val today = LocalDate.now(zone)
+              val d = dt.toLocalDate()
+              return when (d) {
+                  today -> "oggi ${hourFmt.format(dt)}"
+                  today.minusDays(1) -> "ieri ${hourFmt.format(dt)}"
+                  else -> "${dayFmt.format(dt)}, ${hourFmt.format(dt)}"
+              }
+          }
+
+          @Composable
+          fun ColorButton(
+              text: String,
+              color: Color,
+              onClick: () -> Unit,
+              modifier: Modifier = Modifier
+          ) {
+              Button(
+                  onClick = onClick,
+                  modifier = modifier.heightIn(min = 48.dp),
+                  shape = RoundedCornerShape(14.dp),
+                  colors = ButtonDefaults.buttonColors(containerColor = color, contentColor = Bg)
+              ) {
+                  Text(text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              }
+          }
+
+          @Composable
+          private fun WaveIcon(color: Color, phase: Float, animated: Boolean, modifier: Modifier = Modifier.size(52.dp)) {
+              Canvas(modifier) {
+                  val w = size.width
+                  val cy = size.height / 2f
+                  val cx = w * 0.18f
+                  drawCircle(color, radius = w * 0.075f, center = Offset(cx, cy))
+                  for (i in 0..2) {
+                      val r = w * (0.22f + i * 0.18f)
+                      val alpha = if (animated) {
+                          0.25f + 0.75f * (0.5f + 0.5f * sin(2f * PI.toFloat() * (phase - i * 0.2f)))
+                      } else {
+                          1f
+                      }
+                      drawArc(
+                          color = color.copy(alpha = alpha),
+                          startAngle = -40f,
+                          sweepAngle = 80f,
+                          useCenter = false,
+                          topLeft = Offset(cx - r, cy - r),
+                          size = Size(2f * r, 2f * r),
+                          style = Stroke(width = w * 0.065f, cap = StrokeCap.Round)
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          private fun AnimatedWave(color: Color) {
+              val transition = rememberInfiniteTransition(label = "wave")
+              val phase by transition.animateFloat(
+                  initialValue = 0f,
+                  targetValue = 1f,
+                  animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing), RepeatMode.Restart),
+                  label = "phase"
+              )
+              WaveIcon(color, phase, animated = true)
+          }
+
+          @Composable
+          private fun Pill(text: String, color: Color) {
+              Box(
+                  Modifier
+                      .clip(RoundedCornerShape(99.dp))
+                      .background(color.copy(alpha = 0.18f))
+                      .padding(horizontal = 10.dp, vertical = 3.dp)
+              ) {
+                  Text(text, color = color, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp)
+              }
+          }
+
+          @Composable
+          fun ScannerCard(state: ScanState, tags: List<Tag>) {
+              val result = state as? ScanState.Result
+              val tag = result?.let { r -> tags.firstOrNull { it.id == r.id } }
+              val accent = when {
+                  state is ScanState.Reading -> Blue
+                  result != null -> if (result.isNew) Amber else Green
+                  else -> TextLo
+              }
+              Card(
+                  shape = RoundedCornerShape(20.dp),
+                  colors = CardDefaults.cardColors(containerColor = CardDark),
+                  border = BorderStroke(1.5.dp, if (state is ScanState.Idle) Line else accent),
+                  modifier = Modifier.fillMaxWidth()
+              ) {
+                  Row(
+                      Modifier.padding(16.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(16.dp)
+                  ) {
+                      if (state is ScanState.Reading) AnimatedWave(accent) else WaveIcon(accent, 0f, animated = false)
+                      Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                          when {
+                              state is ScanState.Reading -> {
+                                  Label("LETTURA IN CORSO", accent)
+                                  Text("Sto ricevendo il codice dal lettore", color = TextHi)
+                              }
+                              result != null -> {
+                                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                      Label("TAG LETTO", accent)
+                                      Pill(if (result.isNew) "NUOVO" else "IN ARCHIVIO", accent)
+                                  }
+                                  Text(
+                                      result.code,
+                                      fontFamily = FontFamily.Monospace,
+                                      fontSize = 22.sp,
+                                      fontWeight = FontWeight.Medium,
+                                      color = TextHi
+                                  )
+                                  val name = tag?.name.orEmpty()
+                                  Text(
+                                      name.ifBlank { "Senza nome" },
+                                      color = if (name.isBlank()) TextLo else TextHi,
+                                      fontWeight = if (name.isBlank()) FontWeight.Normal else FontWeight.SemiBold
+                                  )
+                                  if (tag != null) {
+                                      Text(
+                                          "Letto ${tag.readCount} ${if (tag.readCount == 1) "volta" else "volte"}. Prima volta ${whenText(tag.createdAt)}.",
+                                          color = TextLo,
+                                          fontSize = 13.sp
+                                      )
+                                  }
+                              }
+                              else -> {
+                                  Label("IN ASCOLTO", accent)
+                                  Text("Collega il lettore alla presa USB-C e passa un tag. Tocca fuori dai campi di testo per leggere.", color = TextHi)
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun Label(text: String, color: Color) {
+              Text(text, color = color, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+          }
+
+          private val avatarColors = listOf(Blue, Green, Amber, Coral, Violet)
+
+          @Composable
+          fun TagRow(tag: Tag, onClick: () -> Unit) {
+              val color = avatarColors[(tag.id % avatarColors.size).toInt()]
+              Card(
+                  shape = RoundedCornerShape(16.dp),
+                  colors = CardDefaults.cardColors(containerColor = CardDark),
+                  modifier = Modifier
+                      .fillMaxWidth()
+                      .clip(RoundedCornerShape(16.dp))
+                      .clickable(onClick = onClick)
+              ) {
+                  Row(
+                      Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(12.dp)
+                  ) {
+                      Box(
+                          Modifier
+                              .size(44.dp)
+                              .clip(CircleShape)
+                              .background(if (tag.name.isBlank()) Line else color.copy(alpha = 0.2f)),
+                          contentAlignment = Alignment.Center
+                      ) {
+                          Text(
+                              tag.name.trim().firstOrNull()?.uppercase() ?: "?",
+                              color = if (tag.name.isBlank()) TextLo else color,
+                              fontWeight = FontWeight.Bold,
+                              fontSize = 18.sp
+                          )
+                      }
+                      Column(Modifier.weight(1f)) {
+                          Text(
+                              tag.name.ifBlank { "Senza nome" },
+                              color = if (tag.name.isBlank()) TextLo else TextHi,
+                              fontWeight = if (tag.name.isBlank()) FontWeight.Normal else FontWeight.SemiBold,
+                              maxLines = 1,
+                              overflow = TextOverflow.Ellipsis
+                          )
+                          Text(
+                              tag.code,
+                              color = TextLo,
+                              fontFamily = FontFamily.Monospace,
+                              fontSize = 13.sp,
+                              maxLines = 1,
+                              overflow = TextOverflow.Ellipsis
+                          )
+                      }
+                      Column(horizontalAlignment = Alignment.End) {
+                          Text(whenText(tag.lastSeen), color = TextLo, fontSize = 12.sp)
+                          Text(
+                              "${tag.readCount} ${if (tag.readCount == 1) "lettura" else "letture"}",
+                              color = color,
+                              fontSize = 12.sp,
+                              fontWeight = FontWeight.SemiBold
+                          )
+                      }
+                  }
+              }
+          }
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/java/app/archiviotag/ui'
+          cat > 'app/src/main/java/app/archiviotag/ui/MainScreen.kt' <<'__ARCHIVIO_FINE__'
+          package app.archiviotag.ui
+
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.gestures.detectTapGestures
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.consumeWindowInsets
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.imePadding
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.text.KeyboardActions
+          import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.Close
+          import androidx.compose.material.icons.filled.Search
+          import androidx.compose.material3.AlertDialog
+          import androidx.compose.material3.Icon
+          import androidx.compose.material3.IconButton
+          import androidx.compose.material3.OutlinedTextField
+          import androidx.compose.material3.OutlinedTextFieldDefaults
+          import androidx.compose.material3.Scaffold
+          import androidx.compose.material3.SnackbarHost
+          import androidx.compose.material3.SnackbarHostState
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.TextButton
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.LaunchedEffect
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.rememberCoroutineScope
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.focus.FocusRequester
+          import androidx.compose.ui.focus.focusRequester
+          import androidx.compose.ui.focus.onFocusChanged
+          import androidx.compose.ui.input.pointer.pointerInput
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalFocusManager
+          import androidx.compose.ui.text.font.FontFamily
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.input.ImeAction
+          import androidx.compose.ui.text.input.KeyboardCapitalization
+          import androidx.compose.ui.text.style.TextAlign
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.lifecycle.compose.collectAsStateWithLifecycle
+          import app.archiviotag.TagViewModel
+          import app.archiviotag.data.Tag
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import java.time.LocalDate
+
+          @Composable
+          fun MainScreen(vm: TagViewModel) {
+              val filtered by vm.filtered.collectAsStateWithLifecycle()
+              val all by vm.tags.collectAsStateWithLifecycle()
+              val query by vm.query.collectAsStateWithLifecycle()
+              val scope = rememberCoroutineScope()
+              val ctx = LocalContext.current
+              val focus = LocalFocusManager.current
+              val snack = remember { SnackbarHostState() }
+
+              val exportLauncher = rememberLauncherForActivityResult(
+                  ActivityResultContracts.CreateDocument("text/csv")
+              ) { uri ->
+                  if (uri != null) {
+                      scope.launch {
+                          val csv = vm.buildCsv()
+                          val ok = withContext(Dispatchers.IO) {
+                              runCatching {
+                                  ctx.contentResolver.openOutputStream(uri)?.use { it.write(csv.toByteArray(Charsets.UTF_8)) }
+                              }.isSuccess
+                          }
+                          snack.showSnackbar(if (ok) "Archivio esportato" else "Esportazione non riuscita")
+                      }
+                  }
+              }
+              val importLauncher = rememberLauncherForActivityResult(
+                  ActivityResultContracts.OpenDocument()
+              ) { uri ->
+                  if (uri != null) {
+                      scope.launch {
+                          val text = withContext(Dispatchers.IO) {
+                              runCatching {
+                                  ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                              }.getOrNull()
+                          }
+                          if (text == null) {
+                              snack.showSnackbar("Non riesco a leggere il file")
+                          } else {
+                              val n = vm.importCsv(text)
+                              snack.showSnackbar(if (n == 0) "Nessun tag trovato nel file" else "Importati $n tag")
+                          }
+                      }
+                  }
+              }
+
+              Scaffold(
+                  containerColor = Bg,
+                  snackbarHost = { SnackbarHost(snack) }
+              ) { pad ->
+                  Column(
+                      Modifier
+                          .padding(pad)
+                          .consumeWindowInsets(pad)
+                          .imePadding()
+                          .padding(horizontal = 16.dp)
+                          .pointerInput(Unit) { detectTapGestures { focus.clearFocus() } },
+                      verticalArrangement = Arrangement.spacedBy(14.dp)
+                  ) {
+                      Column(Modifier.padding(top = 8.dp)) {
+                          Text("Archivio Tag", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = TextHi)
+                          Text("Lettore RFID 125 kHz", color = TextLo, fontSize = 14.sp)
+                      }
+
+                      ScannerCard(vm.scanState, all)
+
+                      OutlinedTextField(
+                          value = query,
+                          onValueChange = { vm.query.value = it },
+                          modifier = Modifier
+                              .fillMaxWidth()
+                              .onFocusChanged { vm.searchFocused = it.isFocused },
+                          singleLine = true,
+                          shape = RoundedCornerShape(16.dp),
+                          placeholder = { Text("Cerca per nome, nota o codice", color = TextLo) },
+                          leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = TextLo) },
+                          trailingIcon = {
+                              if (query.isNotEmpty()) {
+                                  IconButton(onClick = { vm.query.value = "" }) {
+                                      Icon(Icons.Filled.Close, contentDescription = "Cancella ricerca", tint = TextLo)
+                                  }
+                              }
+                          },
+                          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                          keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                          colors = OutlinedTextFieldDefaults.colors(
+                              focusedContainerColor = SurfaceDark,
+                              unfocusedContainerColor = SurfaceDark
+                          )
+                      )
+
+                      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                          Text(
+                              if (query.isBlank()) "${all.size} ${if (all.size == 1) "tag salvato" else "tag salvati"}"
+                              else "${filtered.size} trovati su ${all.size}",
+                              color = TextHi,
+                              fontWeight = FontWeight.SemiBold
+                          )
+                          Text("dal più recente", color = TextLo, fontSize = 13.sp)
+                      }
+
+                      if (filtered.isEmpty()) {
+                          Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                              Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                  Text(
+                                      if (all.isEmpty()) "Ancora nessun tag" else "Nessun risultato",
+                                      color = TextHi,
+                                      fontSize = 18.sp,
+                                      fontWeight = FontWeight.SemiBold
+                                  )
+                                  Text(
+                                      if (all.isEmpty()) "Passa un tag sul lettore: il codice compare qui sopra e puoi dargli un nome."
+                                      else "Prova con un altro nome o con una parte del codice.",
+                                      color = TextLo,
+                                      textAlign = TextAlign.Center
+                                  )
+                              }
+                          }
+                      } else {
+                          LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                              items(filtered, key = { it.id }) { tag ->
+                                  TagRow(tag) { vm.editing = tag }
+                              }
+                          }
+                      }
+
+                      Row(
+                          Modifier
+                              .fillMaxWidth()
+                              .padding(bottom = 10.dp),
+                          horizontalArrangement = Arrangement.spacedBy(10.dp)
+                      ) {
+                          ColorButton("Aggiungi", Violet, { vm.manualOpen = true }, Modifier.weight(1f))
+                          ColorButton("Esporta", Amber, { exportLauncher.launch("tag-rfid-${LocalDate.now()}.csv") }, Modifier.weight(1f))
+                          ColorButton(
+                              "Importa",
+                              Blue,
+                              {
+                                  importLauncher.launch(
+                                      arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/vnd.ms-excel")
+                                  )
+                              },
+                              Modifier.weight(1f)
+                          )
+                      }
+                  }
+              }
+
+              vm.editing?.let { EditDialog(it, vm) }
+              if (vm.manualOpen) ManualDialog(vm)
+          }
+
+          @Composable
+          private fun EditDialog(tag: Tag, vm: TagViewModel) {
+              var name by remember(tag.id) { mutableStateOf(tag.name) }
+              var note by remember(tag.id) { mutableStateOf(tag.note) }
+              var armed by remember(tag.id) { mutableStateOf(false) }
+              val requester = remember { FocusRequester() }
+
+              LaunchedEffect(tag.id) {
+                  delay(250)
+                  runCatching { requester.requestFocus() }
+              }
+
+              AlertDialog(
+                  onDismissRequest = { vm.editing = null },
+                  containerColor = SurfaceDark,
+                  title = { Text("Dettagli tag", fontWeight = FontWeight.Bold, color = TextHi) },
+                  text = {
+                      Column(
+                          Modifier.verticalScroll(rememberScrollState()),
+                          verticalArrangement = Arrangement.spacedBy(12.dp)
+                      ) {
+                          Text(tag.code, fontFamily = FontFamily.Monospace, fontSize = 20.sp, color = Blue)
+                          OutlinedTextField(
+                              value = name,
+                              onValueChange = { name = it },
+                              label = { Text("Nome") },
+                              singleLine = true,
+                              modifier = Modifier
+                                  .fillMaxWidth()
+                                  .focusRequester(requester),
+                              keyboardOptions = KeyboardOptions(
+                                  capitalization = KeyboardCapitalization.Sentences,
+                                  imeAction = ImeAction.Next
+                              )
+                          )
+                          OutlinedTextField(
+                              value = note,
+                              onValueChange = { note = it },
+                              label = { Text("Nota (facoltativa)") },
+                              minLines = 2,
+                              maxLines = 4,
+                              modifier = Modifier.fillMaxWidth(),
+                              keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences)
+                          )
+                          Text(
+                              "Prima lettura ${whenText(tag.createdAt)}. Ultima ${whenText(tag.lastSeen)}. Letture: ${tag.readCount}.",
+                              color = TextLo,
+                              fontSize = 13.sp
+                          )
+                          ColorButton(
+                              if (armed) "Tocca ancora per eliminare" else "Elimina",
+                              Coral,
+                              {
+                                  if (armed) {
+                                      vm.delete(tag)
+                                  } else {
+                                      armed = true
+                                  }
+                              },
+                              Modifier.fillMaxWidth()
+                          )
+                      }
+                  },
+                  confirmButton = { ColorButton("Salva", Green, { vm.save(tag, name, note) }) },
+                  dismissButton = {
+                      TextButton(onClick = { vm.editing = null }) { Text("Annulla", color = TextLo) }
+                  }
+              )
+          }
+
+          @Composable
+          private fun ManualDialog(vm: TagViewModel) {
+              var code by remember { mutableStateOf("") }
+              val requester = remember { FocusRequester() }
+              val valid = code.count { !it.isWhitespace() } >= 3
+
+              LaunchedEffect(Unit) {
+                  delay(250)
+                  runCatching { requester.requestFocus() }
+              }
+
+              AlertDialog(
+                  onDismissRequest = { vm.manualOpen = false },
+                  containerColor = SurfaceDark,
+                  title = { Text("Aggiungi un codice", fontWeight = FontWeight.Bold, color = TextHi) },
+                  text = {
+                      OutlinedTextField(
+                          value = code,
+                          onValueChange = { code = it },
+                          label = { Text("Codice del tag") },
+                          singleLine = true,
+                          textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace, fontSize = 18.sp),
+                          modifier = Modifier
+                              .fillMaxWidth()
+                              .focusRequester(requester),
+                          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                          keyboardActions = KeyboardActions(onDone = {
+                              if (valid) {
+                                  vm.manualOpen = false
+                                  vm.register(code)
+                              }
+                          })
+                      )
+                  },
+                  confirmButton = {
+                      ColorButton("Aggiungi", Violet, {
+                          if (valid) {
+                              vm.manualOpen = false
+                              vm.register(code)
+                          }
+                      })
+                  },
+                  dismissButton = {
+                      TextButton(onClick = { vm.manualOpen = false }) { Text("Annulla", color = TextLo) }
+                  }
+              )
+          }
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/java/app/archiviotag/ui'
+          cat > 'app/src/main/java/app/archiviotag/ui/Theme.kt' <<'__ARCHIVIO_FINE__'
+          package app.archiviotag.ui
+
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.darkColorScheme
+          import androidx.compose.runtime.Composable
+          import androidx.compose.ui.graphics.Color
+
+          val Bg = Color(0xFF0B0F17)
+          val SurfaceDark = Color(0xFF131A26)
+          val CardDark = Color(0xFF18212F)
+          val Line = Color(0xFF263244)
+          val TextHi = Color(0xFFE8EEF6)
+          val TextLo = Color(0xFF8FA0B5)
+
+          val Blue = Color(0xFF4DA3FF)
+          val Green = Color(0xFF2EC27E)
+          val Amber = Color(0xFFFFB020)
+          val Coral = Color(0xFFFF5C6C)
+          val Violet = Color(0xFF9B7BFF)
+
+          private val Scheme = darkColorScheme(
+              primary = Blue,
+              onPrimary = Color(0xFF06121F),
+              secondary = Green,
+              tertiary = Violet,
+              background = Bg,
+              onBackground = TextHi,
+              surface = SurfaceDark,
+              onSurface = TextHi,
+              surfaceVariant = CardDark,
+              onSurfaceVariant = TextLo,
+              outline = Line,
+              error = Coral
+          )
+
+          @Composable
+          fun ArchivioTheme(content: @Composable () -> Unit) {
+              MaterialTheme(colorScheme = Scheme, content = content)
+          }
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/res/drawable'
+          cat > 'app/src/main/res/drawable/ic_launcher_foreground.xml' <<'__ARCHIVIO_FINE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#4DA3FF"
+                  android:pathData="M36,49a5,5 0 1,0 0.01,0z" />
+              <path
+                  android:pathData="M46,46A10,10 0 0,1 46,62"
+                  android:strokeWidth="5"
+                  android:strokeLineCap="round"
+                  android:strokeColor="#4DA3FF" />
+              <path
+                  android:pathData="M54,40A18,18 0 0,1 54,68"
+                  android:strokeWidth="5"
+                  android:strokeLineCap="round"
+                  android:strokeColor="#2EC27E" />
+              <path
+                  android:pathData="M62,34A26,26 0 0,1 62,74"
+                  android:strokeWidth="5"
+                  android:strokeLineCap="round"
+                  android:strokeColor="#FFB020" />
+          </vector>
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/res/mipmap-anydpi-v26'
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'__ARCHIVIO_FINE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/res/mipmap-anydpi-v26'
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml' <<'__ARCHIVIO_FINE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/colors.xml' <<'__ARCHIVIO_FINE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg">#0B0F17</color>
+              <color name="ic_launcher_background">#0B0F17</color>
+          </resources>
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/strings.xml' <<'__ARCHIVIO_FINE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Archivio Tag</string>
+          </resources>
+          __ARCHIVIO_FINE__
+          mkdir -p 'app/src/main/res/values'
+          cat > 'app/src/main/res/values/themes.xml' <<'__ARCHIVIO_FINE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.ArchivioTag" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+              </style>
+          </resources>
+          __ARCHIVIO_FINE__
+          cat > 'build.gradle.kts' <<'__ARCHIVIO_FINE__'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+              id("com.google.devtools.ksp") version "2.0.20-1.0.25" apply false
+          }
+          __ARCHIVIO_FINE__
+          cat > 'gradle.properties' <<'__ARCHIVIO_FINE__'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          __ARCHIVIO_FINE__
+          cat > 'settings.gradle.kts' <<'__ARCHIVIO_FINE__'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ArchivioTag"
+          include(":app")
+          __ARCHIVIO_FINE__
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Compila l'APK
+        run: gradle assembleDebug --no-daemon
+      - name: Salva l'APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArchivioTag-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
