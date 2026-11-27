@@ -29,8 +29,18 @@ jobs:
                   applicationId = "app.archiviotag"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.1"
+              }
+
+              // Chiave di firma fissa: gli aggiornamenti futuri si installano sopra la versione già presente.
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file("debug.keystore")
+                      storePassword = "android"
+                      keyAlias = "androiddebugkey"
+                      keyPassword = "android"
+                  }
               }
 
               buildTypes {
@@ -169,6 +179,8 @@ jobs:
           import androidx.activity.compose.setContent
           import androidx.activity.enableEdgeToEdge
           import androidx.activity.viewModels
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
           import app.archiviotag.ui.ArchivioTheme
           import app.archiviotag.ui.MainScreen
 
@@ -189,12 +201,20 @@ jobs:
                   }
               }
 
+              private fun hideKeyboard() {
+                  WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
+                  vm.requestClearFocus()
+              }
+
               /**
-               * Il lettore R65D-USB si comporta come una tastiera: invia le cifre del tag e poi Invio.
-               * Raccogliamo i tasti qui, prima che arrivino alla schermata.
+               * Il lettore R65D-USB si comporta come una tastiera fisica: invia le cifre del tag e poi Invio.
+               * Raccogliamo qui solo i tasti della tastiera fisica, in qualunque momento, anche con il campo di ricerca attivo.
+               * I tasti della tastiera a schermo non vengono toccati, quindi scrivere a mano funziona come sempre.
                */
               override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                  if (!vm.scanEnabled || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
+                  val dev = event.device
+                  val hardware = dev != null && !dev.isVirtual
+                  if (!hardware || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
                       return super.dispatchKeyEvent(event)
                   }
                   val isEnter = event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
@@ -204,9 +224,14 @@ jobs:
                       return true
                   }
                   if (event.isPrintingKey) {
+                      // Mentre si scrive un nome, le cifre del lettore non devono finire nel campo di testo.
+                      if (vm.editing != null) return true
                       if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                           val ch = event.unicodeChar.toChar()
-                          if (!ch.isWhitespace()) vm.appendChar(ch)
+                          if (!ch.isWhitespace() && ch.code != 0) {
+                              if (!vm.hasBuffer()) hideKeyboard()
+                              vm.appendChar(ch)
+                          }
                       }
                       return true
                   }
@@ -223,6 +248,7 @@ jobs:
           import android.os.VibrationEffect
           import android.os.Vibrator
           import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableIntStateOf
           import androidx.compose.runtime.mutableStateOf
           import androidx.compose.runtime.setValue
           import androidx.lifecycle.AndroidViewModel
@@ -253,6 +279,7 @@ jobs:
               private val mutex = Mutex()
               private val buffer = StringBuilder()
               private var resetJob: Job? = null
+              private var litJob: Job? = null
               private var lastResult: ScanState.Result? = null
 
               val query = MutableStateFlow("")
@@ -271,19 +298,38 @@ jobs:
 
               var scanState: ScanState by mutableStateOf(ScanState.Idle)
                   private set
+
+              /** Il simbolo RFID resta acceso per un paio di secondi dopo ogni lettura. */
+              var iconLit: Boolean by mutableStateOf(false)
+                  private set
+
+              /** Ogni incremento chiede alla schermata di togliere il focus dai campi di testo (e quindi la tastiera). */
+              var clearFocusSignal: Int by mutableIntStateOf(0)
+                  private set
+
               var editing: Tag? by mutableStateOf(null)
-              var searchFocused: Boolean by mutableStateOf(false)
               var manualOpen: Boolean by mutableStateOf(false)
 
-              /** Il lettore USB "scrive" come una tastiera: ascoltiamo solo quando nessun campo di testo è attivo. */
-              val scanEnabled: Boolean
-                  get() = !searchFocused && editing == null && !manualOpen
+              fun requestClearFocus() {
+                  clearFocusSignal++
+              }
 
               fun hasBuffer(): Boolean = buffer.isNotEmpty()
 
+              private fun lightUp() {
+                  iconLit = true
+                  litJob?.cancel()
+                  litJob = viewModelScope.launch {
+                      delay(2500)
+                      iconLit = false
+                  }
+              }
+
               fun appendChar(ch: Char) {
+                  if (buffer.isEmpty()) requestClearFocus()
                   buffer.append(ch)
                   scanState = ScanState.Reading
+                  lightUp()
                   resetJob?.cancel()
                   resetJob = viewModelScope.launch {
                       delay(600)
@@ -321,7 +367,11 @@ jobs:
                           lastResult = result
                           scanState = result
                           query.value = ""
-                          if (tag.name.isBlank()) editing = tag
+                          manualOpen = false
+                          lightUp()
+                          requestClearFocus()
+                          // La tastiera compare solo se il tag è nuovo (o non ha ancora un nome).
+                          editing = if (tag.name.isBlank()) tag else null
                           vibrate()
                       }
                   }
@@ -518,6 +568,7 @@ jobs:
           import androidx.compose.ui.draw.clip
           import androidx.compose.ui.geometry.Offset
           import androidx.compose.ui.geometry.Size
+          import androidx.compose.ui.graphics.Brush
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.graphics.StrokeCap
           import androidx.compose.ui.graphics.drawscope.Stroke
@@ -538,6 +589,18 @@ jobs:
 
           private val dayFmt = DateTimeFormatter.ofPattern("d MMM", Locale.ITALIAN)
           private val hourFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.ITALIAN)
+
+          private val avatarColors = listOf(Blue, Green, Amber, Coral, Violet)
+
+          /** Ogni tag ha il suo colore, lo stesso nell'elenco e nella finestra "In ascolto". */
+          fun tagColor(id: Long): Color = avatarColors[(id % avatarColors.size).toInt()]
+
+          /** Converte il codice decimale del lettore in esadecimale (8 cifre). Se il codice non è un numero, ritorna null. */
+          fun hexOf(code: String): String? {
+              if (code.isEmpty() || code.length > 18 || !code.all { it in '0'..'9' }) return null
+              val v = code.toLongOrNull() ?: return null
+              return v.toString(16).uppercase().padStart(8, '0')
+          }
 
           fun whenText(ts: Long): String {
               val zone = ZoneId.systemDefault()
@@ -569,18 +632,29 @@ jobs:
           }
 
           @Composable
-          private fun WaveIcon(color: Color, phase: Float, animated: Boolean, modifier: Modifier = Modifier.size(52.dp)) {
-              Canvas(modifier) {
+          private fun WaveIcon(color: Color, lit: Boolean, phase: Float = 0f, animated: Boolean = false) {
+              Canvas(Modifier.size(52.dp)) {
                   val w = size.width
                   val cy = size.height / 2f
                   val cx = w * 0.18f
+                  if (lit || animated) {
+                      drawCircle(
+                          brush = Brush.radialGradient(
+                              colors = listOf(color.copy(alpha = 0.35f), Color.Transparent),
+                              center = Offset(w * 0.5f, cy),
+                              radius = w * 0.6f
+                          ),
+                          radius = w * 0.6f,
+                          center = Offset(w * 0.5f, cy)
+                      )
+                  }
                   drawCircle(color, radius = w * 0.075f, center = Offset(cx, cy))
                   for (i in 0..2) {
                       val r = w * (0.22f + i * 0.18f)
-                      val alpha = if (animated) {
-                          0.25f + 0.75f * (0.5f + 0.5f * sin(2f * PI.toFloat() * (phase - i * 0.2f)))
-                      } else {
-                          1f
+                      val alpha = when {
+                          animated -> 0.25f + 0.75f * (0.5f + 0.5f * sin(2f * PI.toFloat() * (phase - i * 0.2f)))
+                          lit -> 1f
+                          else -> 0.35f
                       }
                       drawArc(
                           color = color.copy(alpha = alpha),
@@ -604,7 +678,7 @@ jobs:
                   animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing), RepeatMode.Restart),
                   label = "phase"
               )
-              WaveIcon(color, phase, animated = true)
+              WaveIcon(color, lit = true, phase = phase, animated = true)
           }
 
           @Composable
@@ -620,12 +694,17 @@ jobs:
           }
 
           @Composable
-          fun ScannerCard(state: ScanState, tags: List<Tag>) {
+          private fun Label(text: String, color: Color) {
+              Text(text, color = color, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+          }
+
+          @Composable
+          fun ScannerCard(state: ScanState, tags: List<Tag>, lit: Boolean) {
               val result = state as? ScanState.Result
               val tag = result?.let { r -> tags.firstOrNull { it.id == r.id } }
               val accent = when {
                   state is ScanState.Reading -> Blue
-                  result != null -> if (result.isNew) Amber else Green
+                  result != null -> tagColor(result.id)
                   else -> TextLo
               }
               Card(
@@ -639,8 +718,12 @@ jobs:
                       verticalAlignment = Alignment.CenterVertically,
                       horizontalArrangement = Arrangement.spacedBy(16.dp)
                   ) {
-                      if (state is ScanState.Reading) AnimatedWave(accent) else WaveIcon(accent, 0f, animated = false)
-                      Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                      if (state is ScanState.Reading) {
+                          AnimatedWave(accent)
+                      } else {
+                          WaveIcon(accent, lit = lit && result != null)
+                      }
+                      Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                           when {
                               state is ScanState.Reading -> {
                                   Label("LETTURA IN CORSO", accent)
@@ -658,23 +741,23 @@ jobs:
                                       fontWeight = FontWeight.Medium,
                                       color = TextHi
                                   )
+                                  val hex = hexOf(result.code)
+                                  if (hex != null) {
+                                      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                          Text("HEX", color = TextLo, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                                          Text(hex, color = TextLo, fontFamily = FontFamily.Monospace, fontSize = 15.sp)
+                                      }
+                                  }
                                   val name = tag?.name.orEmpty()
                                   Text(
                                       name.ifBlank { "Senza nome" },
                                       color = if (name.isBlank()) TextLo else TextHi,
                                       fontWeight = if (name.isBlank()) FontWeight.Normal else FontWeight.SemiBold
                                   )
-                                  if (tag != null) {
-                                      Text(
-                                          "Letto ${tag.readCount} ${if (tag.readCount == 1) "volta" else "volte"}. Prima volta ${whenText(tag.createdAt)}.",
-                                          color = TextLo,
-                                          fontSize = 13.sp
-                                      )
-                                  }
                               }
                               else -> {
                                   Label("IN ASCOLTO", accent)
-                                  Text("Collega il lettore alla presa USB-C e passa un tag. Tocca fuori dai campi di testo per leggere.", color = TextHi)
+                                  Text("Passa un tag sul lettore.", color = TextHi)
                               }
                           }
                       }
@@ -683,18 +766,12 @@ jobs:
           }
 
           @Composable
-          private fun Label(text: String, color: Color) {
-              Text(text, color = color, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
-          }
-
-          private val avatarColors = listOf(Blue, Green, Amber, Coral, Violet)
-
-          @Composable
-          fun TagRow(tag: Tag, onClick: () -> Unit) {
-              val color = avatarColors[(tag.id % avatarColors.size).toInt()]
+          fun TagRow(tag: Tag, highlighted: Boolean, onClick: () -> Unit) {
+              val color = tagColor(tag.id)
               Card(
                   shape = RoundedCornerShape(16.dp),
                   colors = CardDefaults.cardColors(containerColor = CardDark),
+                  border = if (highlighted) BorderStroke(1.5.dp, color) else null,
                   modifier = Modifier
                       .fillMaxWidth()
                       .clip(RoundedCornerShape(16.dp))
@@ -736,15 +813,7 @@ jobs:
                               overflow = TextOverflow.Ellipsis
                           )
                       }
-                      Column(horizontalAlignment = Alignment.End) {
-                          Text(whenText(tag.lastSeen), color = TextLo, fontSize = 12.sp)
-                          Text(
-                              "${tag.readCount} ${if (tag.readCount == 1) "lettura" else "letture"}",
-                              color = color,
-                              fontSize = 12.sp,
-                              fontWeight = FontWeight.SemiBold
-                          )
-                      }
+                      Text(whenText(tag.lastSeen), color = TextLo, fontSize = 12.sp)
                   }
               }
           }
@@ -753,20 +822,30 @@ jobs:
           cat > 'app/src/main/java/app/archiviotag/ui/MainScreen.kt' <<'__ARCHIVIO_FINE__'
           package app.archiviotag.ui
 
+          import android.app.Activity
+          import androidx.activity.compose.BackHandler
           import androidx.activity.compose.rememberLauncherForActivityResult
           import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.background
           import androidx.compose.foundation.gestures.detectTapGestures
           import androidx.compose.foundation.layout.Arrangement
           import androidx.compose.foundation.layout.Box
           import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.ColumnScope
           import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
           import androidx.compose.foundation.layout.consumeWindowInsets
+          import androidx.compose.foundation.layout.fillMaxSize
           import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
           import androidx.compose.foundation.layout.imePadding
           import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.size
+          import androidx.compose.foundation.layout.width
           import androidx.compose.foundation.lazy.LazyColumn
           import androidx.compose.foundation.lazy.items
           import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.CircleShape
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.foundation.text.KeyboardActions
           import androidx.compose.foundation.text.KeyboardOptions
@@ -774,7 +853,10 @@ jobs:
           import androidx.compose.material.icons.Icons
           import androidx.compose.material.icons.filled.Close
           import androidx.compose.material.icons.filled.Search
-          import androidx.compose.material3.AlertDialog
+          import androidx.compose.material3.Card
+          import androidx.compose.material3.CardDefaults
+          import androidx.compose.material3.DropdownMenu
+          import androidx.compose.material3.DropdownMenuItem
           import androidx.compose.material3.Icon
           import androidx.compose.material3.IconButton
           import androidx.compose.material3.OutlinedTextField
@@ -793,12 +875,14 @@ jobs:
           import androidx.compose.runtime.setValue
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
           import androidx.compose.ui.focus.FocusRequester
           import androidx.compose.ui.focus.focusRequester
-          import androidx.compose.ui.focus.onFocusChanged
+          import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.input.pointer.pointerInput
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.platform.LocalFocusManager
+          import androidx.compose.ui.text.TextStyle
           import androidx.compose.ui.text.font.FontFamily
           import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.text.input.ImeAction
@@ -807,6 +891,7 @@ jobs:
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
           import androidx.lifecycle.compose.collectAsStateWithLifecycle
+          import app.archiviotag.ScanState
           import app.archiviotag.TagViewModel
           import app.archiviotag.data.Tag
           import kotlinx.coroutines.Dispatchers
@@ -824,6 +909,11 @@ jobs:
               val ctx = LocalContext.current
               val focus = LocalFocusManager.current
               val snack = remember { SnackbarHostState() }
+              var menuOpen by remember { mutableStateOf(false) }
+              val highlightedId = (vm.scanState as? ScanState.Result)?.id
+
+              // Quando arriva una lettura dal lettore si toglie il focus dai campi di testo, così la tastiera sparisce.
+              LaunchedEffect(vm.clearFocusSignal) { focus.clearFocus() }
 
               val exportLauncher = rememberLauncherForActivityResult(
                   ActivityResultContracts.CreateDocument("text/csv")
@@ -860,114 +950,173 @@ jobs:
                   }
               }
 
-              Scaffold(
-                  containerColor = Bg,
-                  snackbarHost = { SnackbarHost(snack) }
-              ) { pad ->
-                  Column(
-                      Modifier
-                          .padding(pad)
-                          .consumeWindowInsets(pad)
-                          .imePadding()
-                          .padding(horizontal = 16.dp)
-                          .pointerInput(Unit) { detectTapGestures { focus.clearFocus() } },
-                      verticalArrangement = Arrangement.spacedBy(14.dp)
-                  ) {
-                      Column(Modifier.padding(top = 8.dp)) {
-                          Text("Archivio Tag", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = TextHi)
-                          Text("Lettore RFID 125 kHz", color = TextLo, fontSize = 14.sp)
-                      }
-
-                      ScannerCard(vm.scanState, all)
-
-                      OutlinedTextField(
-                          value = query,
-                          onValueChange = { vm.query.value = it },
-                          modifier = Modifier
-                              .fillMaxWidth()
-                              .onFocusChanged { vm.searchFocused = it.isFocused },
-                          singleLine = true,
-                          shape = RoundedCornerShape(16.dp),
-                          placeholder = { Text("Cerca per nome, nota o codice", color = TextLo) },
-                          leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = TextLo) },
-                          trailingIcon = {
-                              if (query.isNotEmpty()) {
-                                  IconButton(onClick = { vm.query.value = "" }) {
-                                      Icon(Icons.Filled.Close, contentDescription = "Cancella ricerca", tint = TextLo)
+              Box(Modifier.fillMaxSize()) {
+                  Scaffold(
+                      containerColor = Bg,
+                      snackbarHost = { SnackbarHost(snack) }
+                  ) { pad ->
+                      Column(
+                          Modifier
+                              .fillMaxSize()
+                              .padding(pad)
+                              .consumeWindowInsets(pad)
+                              .imePadding()
+                              .padding(horizontal = 16.dp)
+                              .pointerInput(Unit) { detectTapGestures { focus.clearFocus() } },
+                          verticalArrangement = Arrangement.spacedBy(14.dp)
+                      ) {
+                          Row(
+                              Modifier
+                                  .fillMaxWidth()
+                                  .padding(top = 8.dp),
+                              verticalAlignment = Alignment.Top,
+                              horizontalArrangement = Arrangement.SpaceBetween
+                          ) {
+                              Column(Modifier.weight(1f)) {
+                                  Text("Archivio Tag", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = TextHi)
+                                  Text("Lettore RFID 125 kHz", color = TextLo, fontSize = 14.sp)
+                              }
+                              Box {
+                                  ColorButton("Altro", Amber, { menuOpen = true })
+                                  DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                      MenuEntry("Quit", Coral) {
+                                          menuOpen = false
+                                          (ctx as? Activity)?.finishAffinity()
+                                      }
+                                      MenuEntry("Esporta", Amber) {
+                                          menuOpen = false
+                                          exportLauncher.launch("tag-rfid-${LocalDate.now()}.csv")
+                                      }
+                                      MenuEntry("Importa", Blue) {
+                                          menuOpen = false
+                                          importLauncher.launch(
+                                              arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/vnd.ms-excel")
+                                          )
+                                      }
                                   }
                               }
-                          },
-                          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                          keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-                          colors = OutlinedTextFieldDefaults.colors(
-                              focusedContainerColor = SurfaceDark,
-                              unfocusedContainerColor = SurfaceDark
-                          )
-                      )
-
-                      Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                          Text(
-                              if (query.isBlank()) "${all.size} ${if (all.size == 1) "tag salvato" else "tag salvati"}"
-                              else "${filtered.size} trovati su ${all.size}",
-                              color = TextHi,
-                              fontWeight = FontWeight.SemiBold
-                          )
-                          Text("dal più recente", color = TextLo, fontSize = 13.sp)
-                      }
-
-                      if (filtered.isEmpty()) {
-                          Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                              Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                  Text(
-                                      if (all.isEmpty()) "Ancora nessun tag" else "Nessun risultato",
-                                      color = TextHi,
-                                      fontSize = 18.sp,
-                                      fontWeight = FontWeight.SemiBold
-                                  )
-                                  Text(
-                                      if (all.isEmpty()) "Passa un tag sul lettore: il codice compare qui sopra e puoi dargli un nome."
-                                      else "Prova con un altro nome o con una parte del codice.",
-                                      color = TextLo,
-                                      textAlign = TextAlign.Center
-                                  )
-                              }
                           }
-                      } else {
-                          LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                              items(filtered, key = { it.id }) { tag ->
-                                  TagRow(tag) { vm.editing = tag }
-                              }
-                          }
-                      }
 
-                      Row(
-                          Modifier
-                              .fillMaxWidth()
-                              .padding(bottom = 10.dp),
-                          horizontalArrangement = Arrangement.spacedBy(10.dp)
-                      ) {
-                          ColorButton("Aggiungi", Violet, { vm.manualOpen = true }, Modifier.weight(1f))
-                          ColorButton("Esporta", Amber, { exportLauncher.launch("tag-rfid-${LocalDate.now()}.csv") }, Modifier.weight(1f))
-                          ColorButton(
-                              "Importa",
-                              Blue,
-                              {
-                                  importLauncher.launch(
-                                      arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/vnd.ms-excel")
-                                  )
+                          ScannerCard(vm.scanState, all, vm.iconLit)
+
+                          OutlinedTextField(
+                              value = query,
+                              onValueChange = { vm.query.value = it },
+                              modifier = Modifier.fillMaxWidth(),
+                              singleLine = true,
+                              shape = RoundedCornerShape(16.dp),
+                              placeholder = { Text("Cerca per nome, nota o codice", color = TextLo) },
+                              leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = TextLo) },
+                              trailingIcon = {
+                                  if (query.isNotEmpty()) {
+                                      IconButton(onClick = { vm.query.value = "" }) {
+                                          Icon(Icons.Filled.Close, contentDescription = "Cancella ricerca", tint = TextLo)
+                                      }
+                                  }
                               },
-                              Modifier.weight(1f)
+                              keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                              keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+                              colors = OutlinedTextFieldDefaults.colors(
+                                  focusedContainerColor = SurfaceDark,
+                                  unfocusedContainerColor = SurfaceDark
+                              )
+                          )
+
+                          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                              Text(
+                                  if (query.isBlank()) "${all.size} ${if (all.size == 1) "tag salvato" else "tag salvati"}"
+                                  else "${filtered.size} trovati su ${all.size}",
+                                  color = TextHi,
+                                  fontWeight = FontWeight.SemiBold
+                              )
+                              Text("dal più recente", color = TextLo, fontSize = 13.sp)
+                          }
+
+                          if (filtered.isEmpty()) {
+                              Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                  Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                      Text(
+                                          if (all.isEmpty()) "Ancora nessun tag" else "Nessun risultato",
+                                          color = TextHi,
+                                          fontSize = 18.sp,
+                                          fontWeight = FontWeight.SemiBold
+                                      )
+                                      Text(
+                                          if (all.isEmpty()) "Passa un tag sul lettore: il codice compare qui sopra e puoi dargli un nome."
+                                          else "Prova con un altro nome o con una parte del codice.",
+                                          color = TextLo,
+                                          textAlign = TextAlign.Center
+                                      )
+                                  }
+                              }
+                          } else {
+                              LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                  items(filtered, key = { it.id }) { tag ->
+                                      TagRow(tag, highlighted = tag.id == highlightedId) { vm.editing = tag }
+                                  }
+                              }
+                          }
+
+                          ColorButton(
+                              "Aggiungi TAG",
+                              Violet,
+                              { vm.manualOpen = true },
+                              Modifier
+                                  .fillMaxWidth()
+                                  .padding(bottom = 10.dp)
+                                  .height(56.dp)
                           )
                       }
                   }
-              }
 
-              vm.editing?.let { EditDialog(it, vm) }
-              if (vm.manualOpen) ManualDialog(vm)
+                  vm.editing?.let { EditOverlay(it, vm) }
+                  if (vm.manualOpen) ManualOverlay(vm)
+              }
           }
 
           @Composable
-          private fun EditDialog(tag: Tag, vm: TagViewModel) {
+          private fun MenuEntry(text: String, color: Color, onClick: () -> Unit) {
+              DropdownMenuItem(
+                  text = { Text(text, color = color, fontWeight = FontWeight.SemiBold) },
+                  leadingIcon = { Box(Modifier.size(10.dp).clip(CircleShape).background(color)) },
+                  onClick = onClick
+              )
+          }
+
+          /** Finestra sopra la schermata. Sta nella stessa finestra dell'app, così il lettore resta sempre ascoltato. */
+          @Composable
+          private fun Overlay(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+              BackHandler(onBack = onDismiss)
+              Box(
+                  Modifier
+                      .fillMaxSize()
+                      .background(Color.Black.copy(alpha = 0.6f))
+                      .pointerInput(Unit) { detectTapGestures { onDismiss() } }
+                      .imePadding()
+                      .padding(16.dp),
+                  contentAlignment = Alignment.Center
+              ) {
+                  Card(
+                      shape = RoundedCornerShape(24.dp),
+                      colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .pointerInput(Unit) { detectTapGestures { } }
+                  ) {
+                      Column(
+                          Modifier
+                              .padding(20.dp)
+                              .verticalScroll(rememberScrollState()),
+                          verticalArrangement = Arrangement.spacedBy(12.dp)
+                      ) {
+                          content()
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun EditOverlay(tag: Tag, vm: TagViewModel) {
               var name by remember(tag.id) { mutableStateOf(tag.name) }
               var note by remember(tag.id) { mutableStateOf(tag.note) }
               var armed by remember(tag.id) { mutableStateOf(false) }
@@ -978,110 +1127,92 @@ jobs:
                   runCatching { requester.requestFocus() }
               }
 
-              AlertDialog(
-                  onDismissRequest = { vm.editing = null },
-                  containerColor = SurfaceDark,
-                  title = { Text("Dettagli tag", fontWeight = FontWeight.Bold, color = TextHi) },
-                  text = {
-                      Column(
-                          Modifier.verticalScroll(rememberScrollState()),
-                          verticalArrangement = Arrangement.spacedBy(12.dp)
-                      ) {
-                          Text(tag.code, fontFamily = FontFamily.Monospace, fontSize = 20.sp, color = Blue)
-                          OutlinedTextField(
-                              value = name,
-                              onValueChange = { name = it },
-                              label = { Text("Nome") },
-                              singleLine = true,
-                              modifier = Modifier
-                                  .fillMaxWidth()
-                                  .focusRequester(requester),
-                              keyboardOptions = KeyboardOptions(
-                                  capitalization = KeyboardCapitalization.Sentences,
-                                  imeAction = ImeAction.Next
-                              )
-                          )
-                          OutlinedTextField(
-                              value = note,
-                              onValueChange = { note = it },
-                              label = { Text("Nota (facoltativa)") },
-                              minLines = 2,
-                              maxLines = 4,
-                              modifier = Modifier.fillMaxWidth(),
-                              keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences)
-                          )
-                          Text(
-                              "Prima lettura ${whenText(tag.createdAt)}. Ultima ${whenText(tag.lastSeen)}. Letture: ${tag.readCount}.",
-                              color = TextLo,
-                              fontSize = 13.sp
-                          )
-                          ColorButton(
-                              if (armed) "Tocca ancora per eliminare" else "Elimina",
-                              Coral,
-                              {
-                                  if (armed) {
-                                      vm.delete(tag)
-                                  } else {
-                                      armed = true
-                                  }
-                              },
-                              Modifier.fillMaxWidth()
-                          )
-                      }
-                  },
-                  confirmButton = { ColorButton("Salva", Green, { vm.save(tag, name, note) }) },
-                  dismissButton = {
-                      TextButton(onClick = { vm.editing = null }) { Text("Annulla", color = TextLo) }
+              Overlay(onDismiss = { vm.editing = null }) {
+                  Text("Dettagli tag", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextHi)
+                  Text(tag.code, fontFamily = FontFamily.Monospace, fontSize = 20.sp, color = Blue)
+                  val hex = hexOf(tag.code)
+                  if (hex != null) {
+                      Text("HEX $hex", fontFamily = FontFamily.Monospace, fontSize = 14.sp, color = TextLo)
                   }
-              )
+                  OutlinedTextField(
+                      value = name,
+                      onValueChange = { name = it },
+                      label = { Text("Nome") },
+                      singleLine = true,
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .focusRequester(requester),
+                      keyboardOptions = KeyboardOptions(
+                          capitalization = KeyboardCapitalization.Sentences,
+                          imeAction = ImeAction.Next
+                      )
+                  )
+                  OutlinedTextField(
+                      value = note,
+                      onValueChange = { note = it },
+                      label = { Text("Nota (facoltativa)") },
+                      minLines = 2,
+                      maxLines = 4,
+                      modifier = Modifier.fillMaxWidth(),
+                      keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences)
+                  )
+                  Text(
+                      "Prima lettura ${whenText(tag.createdAt)}. Ultima ${whenText(tag.lastSeen)}.",
+                      color = TextLo,
+                      fontSize = 13.sp
+                  )
+                  Row(
+                      Modifier.fillMaxWidth(),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.SpaceBetween
+                  ) {
+                      TextButton(onClick = {
+                          if (armed) {
+                              vm.delete(tag)
+                          } else {
+                              armed = true
+                          }
+                      }) {
+                          Text(if (armed) "Tocca ancora" else "Elimina", color = Coral, fontWeight = FontWeight.SemiBold)
+                      }
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          TextButton(onClick = { vm.editing = null }) { Text("Annulla", color = TextLo) }
+                          Spacer(Modifier.width(8.dp))
+                          ColorButton("Salva", Green, { vm.save(tag, name, note) })
+                      }
+                  }
+              }
           }
 
           @Composable
-          private fun ManualDialog(vm: TagViewModel) {
+          private fun ManualOverlay(vm: TagViewModel) {
               var code by remember { mutableStateOf("") }
-              val requester = remember { FocusRequester() }
               val valid = code.count { !it.isWhitespace() } >= 3
 
-              LaunchedEffect(Unit) {
-                  delay(250)
-                  runCatching { requester.requestFocus() }
-              }
-
-              AlertDialog(
-                  onDismissRequest = { vm.manualOpen = false },
-                  containerColor = SurfaceDark,
-                  title = { Text("Aggiungi un codice", fontWeight = FontWeight.Bold, color = TextHi) },
-                  text = {
-                      OutlinedTextField(
-                          value = code,
-                          onValueChange = { code = it },
-                          label = { Text("Codice del tag") },
-                          singleLine = true,
-                          textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace, fontSize = 18.sp),
-                          modifier = Modifier
-                              .fillMaxWidth()
-                              .focusRequester(requester),
-                          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                          keyboardActions = KeyboardActions(onDone = {
-                              if (valid) {
-                                  vm.manualOpen = false
-                                  vm.register(code)
-                              }
-                          })
-                      )
-                  },
-                  confirmButton = {
-                      ColorButton("Aggiungi", Violet, {
-                          if (valid) {
-                              vm.manualOpen = false
-                              vm.register(code)
-                          }
-                      })
-                  },
-                  dismissButton = {
+              Overlay(onDismiss = { vm.manualOpen = false }) {
+                  Text("Aggiungi un codice", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextHi)
+                  Text("Passa il tag sul lettore, oppure scrivi il codice a mano.", color = TextLo)
+                  OutlinedTextField(
+                      value = code,
+                      onValueChange = { code = it },
+                      label = { Text("Codice del tag") },
+                      placeholder = { Text("In attesa del tag…", color = TextLo) },
+                      singleLine = true,
+                      textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 18.sp),
+                      modifier = Modifier.fillMaxWidth(),
+                      keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                      keyboardActions = KeyboardActions(onDone = { if (valid) vm.register(code) })
+                  )
+                  Row(
+                      Modifier.fillMaxWidth(),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.End
+                  ) {
                       TextButton(onClick = { vm.manualOpen = false }) { Text("Annulla", color = TextLo) }
+                      Spacer(Modifier.width(8.dp))
+                      ColorButton("Aggiungi", Violet, { if (valid) vm.register(code) })
                   }
-              )
+              }
           }
           __ARCHIVIO_FINE__
           mkdir -p 'app/src/main/java/app/archiviotag/ui'
@@ -1117,6 +1248,7 @@ jobs:
               onSurface = TextHi,
               surfaceVariant = CardDark,
               onSurfaceVariant = TextLo,
+              surfaceContainer = CardDark,
               outline = Line,
               error = Coral
           )
@@ -1228,6 +1360,59 @@ jobs:
           rootProject.name = "ArchivioTag"
           include(":app")
           __ARCHIVIO_FINE__
+          mkdir -p 'app'
+          cat > 'app/debug.keystore.b64' <<'__ARCHIVIO_FINE__'
+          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
+          AicQ
+          __ARCHIVIO_FINE__
+          base64 -d app/debug.keystore.b64 > app/debug.keystore
+          rm app/debug.keystore.b64
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
