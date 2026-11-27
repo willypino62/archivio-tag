@@ -29,8 +29,8 @@ jobs:
                   applicationId = "app.archiviotag"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "1.1"
+                  versionCode = 3
+                  versionName = "1.2"
               }
 
               // Chiave di firma fissa: gli aggiornamenti futuri si installano sopra la versione già presente.
@@ -173,6 +173,7 @@ jobs:
 
           import android.graphics.Color
           import android.os.Bundle
+          import android.view.KeyCharacterMap
           import android.view.KeyEvent
           import androidx.activity.ComponentActivity
           import androidx.activity.SystemBarStyle
@@ -211,31 +212,43 @@ jobs:
                * Raccogliamo qui solo i tasti della tastiera fisica, in qualunque momento, anche con il campo di ricerca attivo.
                * I tasti della tastiera a schermo non vengono toccati, quindi scrivere a mano funziona come sempre.
                */
+              private var swallowEnterUp = false
+
               override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                  val dev = event.device
-                  val hardware = dev != null && !dev.isVirtual
-                  if (!hardware || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
+                  if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
                       return super.dispatchKeyEvent(event)
                   }
                   val isEnter = event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
                   if (isEnter) {
+                      // Il rilascio dell'Invio che chiude una lettura non deve arrivare ai pulsanti.
+                      if (event.action == KeyEvent.ACTION_UP && swallowEnterUp) {
+                          swallowEnterUp = false
+                          return true
+                      }
                       if (!vm.hasBuffer()) return super.dispatchKeyEvent(event)
-                      if (event.action == KeyEvent.ACTION_DOWN) vm.finishScan()
-                      return true
-                  }
-                  if (event.isPrintingKey) {
-                      // Mentre si scrive un nome, le cifre del lettore non devono finire nel campo di testo.
-                      if (vm.editing != null) return true
-                      if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                          val ch = event.unicodeChar.toChar()
-                          if (!ch.isWhitespace() && ch.code != 0) {
-                              if (!vm.hasBuffer()) hideKeyboard()
-                              vm.appendChar(ch)
-                          }
+                      if (event.action == KeyEvent.ACTION_DOWN) {
+                          swallowEnterUp = true
+                          vm.finishScan()
                       }
                       return true
                   }
-                  return super.dispatchKeyEvent(event)
+                  if (!event.isPrintingKey) return super.dispatchKeyEvent(event)
+
+                  // I tasti della tastiera a schermo hanno l'id -1. Se stai scrivendo a mano in un campo di testo li lasciamo passare.
+                  val fromScreenKeyboard = event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD
+                  val typingByHand = fromScreenKeyboard && (vm.editing != null || vm.manualOpen || vm.searchFocused)
+                  if (typingByHand) return super.dispatchKeyEvent(event)
+
+                  // Tutto il resto arriva dal lettore. Mentre si scrive un nome lo ignoriamo, per non sporcare il campo.
+                  if (vm.editing != null) return true
+                  if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                      val ch = event.unicodeChar.toChar()
+                      if (!ch.isWhitespace() && ch.code != 0) {
+                          if (!vm.hasBuffer()) hideKeyboard()
+                          vm.appendChar(ch)
+                      }
+                  }
+                  return true
               }
           }
           __ARCHIVIO_FINE__
@@ -309,6 +322,7 @@ jobs:
 
               var editing: Tag? by mutableStateOf(null)
               var manualOpen: Boolean by mutableStateOf(false)
+              var searchFocused: Boolean by mutableStateOf(false)
 
               fun requestClearFocus() {
                   clearFocusSignal++
@@ -566,6 +580,7 @@ jobs:
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
           import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.focus.focusProperties
           import androidx.compose.ui.geometry.Offset
           import androidx.compose.ui.geometry.Size
           import androidx.compose.ui.graphics.Brush
@@ -623,7 +638,8 @@ jobs:
           ) {
               Button(
                   onClick = onClick,
-                  modifier = modifier.heightIn(min = 48.dp),
+                  // Il pulsante non prende il focus dalla tastiera fisica, così l'Invio del lettore non lo preme mai.
+                  modifier = modifier.focusProperties { canFocus = false }.heightIn(min = 48.dp),
                   shape = RoundedCornerShape(14.dp),
                   colors = ButtonDefaults.buttonColors(containerColor = color, contentColor = Bg)
               ) {
@@ -775,6 +791,7 @@ jobs:
                   modifier = Modifier
                       .fillMaxWidth()
                       .clip(RoundedCornerShape(16.dp))
+                      .focusProperties { canFocus = false }
                       .clickable(onClick = onClick)
               ) {
                   Row(
@@ -878,6 +895,7 @@ jobs:
           import androidx.compose.ui.draw.clip
           import androidx.compose.ui.focus.FocusRequester
           import androidx.compose.ui.focus.focusRequester
+          import androidx.compose.ui.focus.onFocusChanged
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.input.pointer.pointerInput
           import androidx.compose.ui.platform.LocalContext
@@ -1002,7 +1020,9 @@ jobs:
                           OutlinedTextField(
                               value = query,
                               onValueChange = { vm.query.value = it },
-                              modifier = Modifier.fillMaxWidth(),
+                              modifier = Modifier
+                                  .fillMaxWidth()
+                                  .onFocusChanged { vm.searchFocused = it.isFocused },
                               singleLine = true,
                               shape = RoundedCornerShape(16.dp),
                               placeholder = { Text("Cerca per nome, nota o codice", color = TextLo) },
