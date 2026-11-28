@@ -29,8 +29,8 @@ jobs:
                   applicationId = "app.archiviotag"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 3
-                  versionName = "1.2"
+                  versionCode = 4
+                  versionName = "1.3"
               }
 
               // Chiave di firma fissa: gli aggiornamenti futuri si installano sopra la versione già presente.
@@ -218,6 +218,9 @@ jobs:
                   if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
                       return super.dispatchKeyEvent(event)
                   }
+                  // Con una finestra aperta (Aggiungi o nome del tag) i tasti vanno al campo di testo, lettore compreso.
+                  if (vm.manualOpen || vm.editing != null) return super.dispatchKeyEvent(event)
+
                   val isEnter = event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
                   if (isEnter) {
                       // Il rilascio dell'Invio che chiude una lettura non deve arrivare ai pulsanti.
@@ -234,13 +237,11 @@ jobs:
                   }
                   if (!event.isPrintingKey) return super.dispatchKeyEvent(event)
 
-                  // I tasti della tastiera a schermo hanno l'id -1. Se stai scrivendo a mano in un campo di testo li lasciamo passare.
+                  // Se stai scrivendo nella ricerca con la tastiera a schermo (id -1), i tasti passano al campo.
                   val fromScreenKeyboard = event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD
-                  val typingByHand = fromScreenKeyboard && (vm.editing != null || vm.manualOpen || vm.searchFocused)
-                  if (typingByHand) return super.dispatchKeyEvent(event)
+                  if (fromScreenKeyboard && vm.searchFocused) return super.dispatchKeyEvent(event)
 
-                  // Tutto il resto arriva dal lettore. Mentre si scrive un nome lo ignoriamo, per non sporcare il campo.
-                  if (vm.editing != null) return true
+                  // Tutto il resto arriva dal lettore.
                   if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                       val ch = event.unicodeChar.toChar()
                       if (!ch.isWhitespace() && ch.code != 0) {
@@ -284,6 +285,9 @@ jobs:
               data object Idle : ScanState
               data object Reading : ScanState
               data class Result(val id: Long, val code: String, val isNew: Boolean) : ScanState
+
+              /** Tag letto dalla schermata iniziale ma non ancora salvato in archivio. */
+              data class Unknown(val code: String) : ScanState
           }
 
           class TagViewModel(app: Application) : AndroidViewModel(app) {
@@ -293,7 +297,7 @@ jobs:
               private val buffer = StringBuilder()
               private var resetJob: Job? = null
               private var litJob: Job? = null
-              private var lastResult: ScanState.Result? = null
+              private var lastResult: ScanState? = null
 
               val query = MutableStateFlow("")
 
@@ -356,9 +360,34 @@ jobs:
                   resetJob?.cancel()
                   val code = buffer.toString()
                   buffer.clear()
-                  if (code.length >= 3) register(code) else scanState = lastResult ?: ScanState.Idle
+                  if (code.length >= 3) lookup(code) else scanState = lastResult ?: ScanState.Idle
               }
 
+              /** Lettura dalla schermata iniziale: cerca il tag in archivio, senza salvare niente di nuovo e senza tastiera. */
+              private fun lookup(raw: String) {
+                  val code = raw.filter { !it.isWhitespace() }
+                  if (code.length < 3) return
+                  viewModelScope.launch {
+                      mutex.withLock {
+                          val existing = dao.findByCode(code)
+                          val result: ScanState
+                          if (existing == null) {
+                              result = ScanState.Unknown(code)
+                          } else {
+                              dao.update(existing.copy(lastSeen = System.currentTimeMillis(), readCount = existing.readCount + 1))
+                              result = ScanState.Result(existing.id, existing.code, false)
+                          }
+                          lastResult = result
+                          scanState = result
+                          query.value = ""
+                          lightUp()
+                          requestClearFocus()
+                          vibrate()
+                      }
+                  }
+              }
+
+              /** Salvataggio dal pulsante "Aggiungi TAG": se il codice è nuovo si apre la finestra del nome. */
               fun register(raw: String) {
                   val code = raw.filter { !it.isWhitespace() }
                   if (code.length < 3) return
@@ -385,7 +414,7 @@ jobs:
                           lightUp()
                           requestClearFocus()
                           // La tastiera compare solo se il tag è nuovo (o non ha ancora un nome).
-                          editing = if (tag.name.isBlank()) tag else null
+                          editing = if (isNew || tag.name.isBlank()) tag else null
                           vibrate()
                       }
                   }
@@ -404,7 +433,7 @@ jobs:
               fun delete(tag: Tag) {
                   viewModelScope.launch {
                       mutex.withLock { dao.delete(tag) }
-                      if (lastResult?.id == tag.id) {
+                      if ((lastResult as? ScanState.Result)?.id == tag.id) {
                           lastResult = null
                           scanState = ScanState.Idle
                       }
@@ -717,10 +746,12 @@ jobs:
           @Composable
           fun ScannerCard(state: ScanState, tags: List<Tag>, lit: Boolean) {
               val result = state as? ScanState.Result
+              val unknown = state as? ScanState.Unknown
               val tag = result?.let { r -> tags.firstOrNull { it.id == r.id } }
               val accent = when {
                   state is ScanState.Reading -> Blue
                   result != null -> tagColor(result.id)
+                  unknown != null -> Amber
                   else -> TextLo
               }
               Card(
@@ -737,7 +768,7 @@ jobs:
                       if (state is ScanState.Reading) {
                           AnimatedWave(accent)
                       } else {
-                          WaveIcon(accent, lit = lit && result != null)
+                          WaveIcon(accent, lit = lit && (result != null || unknown != null))
                       }
                       Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                           when {
@@ -770,6 +801,27 @@ jobs:
                                       color = if (name.isBlank()) TextLo else TextHi,
                                       fontWeight = if (name.isBlank()) FontWeight.Normal else FontWeight.SemiBold
                                   )
+                              }
+                              unknown != null -> {
+                                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                      Label("TAG LETTO", accent)
+                                      Pill("NON IN ARCHIVIO", accent)
+                                  }
+                                  Text(
+                                      unknown.code,
+                                      fontFamily = FontFamily.Monospace,
+                                      fontSize = 22.sp,
+                                      fontWeight = FontWeight.Medium,
+                                      color = TextHi
+                                  )
+                                  val hex = hexOf(unknown.code)
+                                  if (hex != null) {
+                                      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                          Text("HEX", color = TextLo, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                                          Text(hex, color = TextLo, fontFamily = FontFamily.Monospace, fontSize = 15.sp)
+                                      }
+                                  }
+                                  Text("Premi Aggiungi TAG per salvarlo.", color = TextLo, fontSize = 13.sp)
                               }
                               else -> {
                                   Label("IN ASCOLTO", accent)
@@ -895,7 +947,16 @@ jobs:
           import androidx.compose.ui.draw.clip
           import androidx.compose.ui.focus.FocusRequester
           import androidx.compose.ui.focus.focusRequester
+          import androidx.compose.ui.focus.focusProperties
           import androidx.compose.ui.focus.onFocusChanged
+          import androidx.compose.ui.input.key.Key
+          import androidx.compose.ui.input.key.KeyEventType
+          import androidx.compose.ui.input.key.key
+          import androidx.compose.ui.input.key.onPreviewKeyEvent
+          import androidx.compose.ui.input.key.type
+          import androidx.compose.ui.input.pointer.PointerEventPass
+          import androidx.compose.foundation.gestures.awaitEachGesture
+          import androidx.compose.foundation.gestures.awaitFirstDown
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.input.pointer.pointerInput
           import androidx.compose.ui.platform.LocalContext
@@ -928,6 +989,7 @@ jobs:
               val focus = LocalFocusManager.current
               val snack = remember { SnackbarHostState() }
               var menuOpen by remember { mutableStateOf(false) }
+              var searchArmed by remember { mutableStateOf(false) }
               val highlightedId = (vm.scanState as? ScanState.Result)?.id
 
               // Quando arriva una lettura dal lettore si toglie il focus dai campi di testo, così la tastiera sparisce.
@@ -1022,7 +1084,18 @@ jobs:
                               onValueChange = { vm.query.value = it },
                               modifier = Modifier
                                   .fillMaxWidth()
-                                  .onFocusChanged { vm.searchFocused = it.isFocused },
+                                  // La ricerca prende il cursore solo se la tocchi: i tasti del lettore non lo spostano mai qui.
+                                  .focusProperties { canFocus = searchArmed }
+                                  .onFocusChanged {
+                                      vm.searchFocused = it.isFocused
+                                      if (!it.isFocused) searchArmed = false
+                                  }
+                                  .pointerInput(Unit) {
+                                      awaitEachGesture {
+                                          awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                          searchArmed = true
+                                      }
+                                  },
                               singleLine = true,
                               shape = RoundedCornerShape(16.dp),
                               placeholder = { Text("Cerca per nome, nota o codice", color = TextLo) },
@@ -1208,6 +1281,13 @@ jobs:
           private fun ManualOverlay(vm: TagViewModel) {
               var code by remember { mutableStateOf("") }
               val valid = code.count { !it.isWhitespace() } >= 3
+              val requester = remember { FocusRequester() }
+
+              // Il cursore va subito nel campo: il codice letto dal lettore si scrive qui, e la tastiera compare solo ora.
+              LaunchedEffect(Unit) {
+                  delay(200)
+                  runCatching { requester.requestFocus() }
+              }
 
               Overlay(onDismiss = { vm.manualOpen = false }) {
                   Text("Aggiungi un codice", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextHi)
@@ -1219,7 +1299,18 @@ jobs:
                       placeholder = { Text("In attesa del tag…", color = TextLo) },
                       singleLine = true,
                       textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 18.sp),
-                      modifier = Modifier.fillMaxWidth(),
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .focusRequester(requester)
+                          // L'Invio che chiude la lettura del lettore salva il codice.
+                          .onPreviewKeyEvent { e ->
+                              if (e.key == Key.Enter || e.key == Key.NumPadEnter) {
+                                  if (e.type == KeyEventType.KeyDown && code.count { !it.isWhitespace() } >= 3) vm.register(code)
+                                  true
+                              } else {
+                                  false
+                              }
+                          },
                       keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                       keyboardActions = KeyboardActions(onDone = { if (valid) vm.register(code) })
                   )
